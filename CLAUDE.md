@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 An Indian stock analysis system that scrapes financial data from screener.in, fetches live prices from Yahoo Finance, calculates derived metrics, and displays everything in a Streamlit portal. Tracks ~670 companies across multiple industries.
 
-**Database:** `/home/amitbalode/personnel/derived_metrics_analysis.db` (SQLite, ~35 MB)
+**Database:** `/home/amitbalode/personnel/derived_metrics_analysis.db` (SQLite, ~127 MB)
 **Portal:** `stock_portal.py` (Streamlit on port 8501)
 **Virtual env:** `/home/amitbalode/personnel/venv/`
 
@@ -413,51 +413,62 @@ streamlit run stock_portal.py --server.port 8501 --server.headless true
 ## Docker & Cloud Deployment
 
 ### Overview
-The portal runs as a Docker container on AWS EC2, accessible at **https://alphavest.in**
+The portal runs as a Docker container on an **Oracle Cloud Always Free** VM, accessible at **https://alphavest.in**.
+Migrated off AWS EC2/ECR on 2026-12-01 (AWS Free plan credits ran out) — full history, backups and lessons in `MIGRATION_AWS_TO_ORACLE.md`.
 
 ### Infrastructure
 | Resource | Value |
 |----------|-------|
-| **Domain** | `alphavest.in` (BigRock registrar, Cloudflare DNS + SSL) |
-| **EC2 Instance** | `i-0e84f65e1c1b066ef`, `t3.micro`, `ap-south-1` (Mumbai) |
-| **Elastic IP** | `13.204.149.14` (permanent, won't change on stop/start) |
-| **ECR Repository** | `782818417773.dkr.ecr.ap-south-1.amazonaws.com/stock-portal` |
-| **AWS Account** | `782818417773`, IAM user `amitbalode.work` |
-| **SSH Key** | `~/.ssh/stock-portal-key.pem` |
-| **DB on EC2** | `/home/ec2-user/derived_metrics_analysis.db` |
+| **Domain** | `alphavest.in` (BigRock registrar, Cloudflare DNS + SSL). Single proxied A record → `130.210.91.96` |
+| **VM** | Oracle Cloud `alphavest`, `VM.Standard.E2.1.Micro` (Always Free, x86_64, 1 GB RAM + 2 GB swap), India West (Mumbai) |
+| **Public IP** | `130.210.91.96` (ephemeral — survives reboot/stop-start, changes only if the instance is recreated) |
+| **OS** | Ubuntu 22.04, user `ubuntu` |
+| **SSH Key** | `~/.ssh/alphavest-oracle` |
+| **Open ports** | 22, 80 (OCI security list **and** host iptables — Oracle images end INPUT with a REJECT rule; ACCEPT rules must come before it) |
+| **DB on server** | `/home/ubuntu/derived_metrics_analysis.db` (bind-mounted to `/app/derived_metrics_analysis.db`) |
+| **Secrets** | `/home/ubuntu/.streamlit/secrets.toml` (bind-mounted to `/root/.streamlit/secrets.toml`) |
+| **Container registry** | None — images are streamed over SSH (`docker save \| ssh docker load`) |
 
-### SSH into EC2
+### SSH into the server
 ```bash
-ssh -i ~/.ssh/stock-portal-key.pem ec2-user@13.204.149.14
+ssh -i ~/.ssh/alphavest-oracle ubuntu@130.210.91.96
 ```
 
-### Copy DB from Mac to EC2
+### Copy DB from Mac to server
+The container bind-mounts the single DB file, so stop it and `cp` **into** the existing file (keeps the inode; `mv` would leave the container on the old file):
 ```bash
-scp -i ~/.ssh/stock-portal-key.pem \
-  /Users/abalode/personnel/derived_metrics_analysis.db \
-  ec2-user@13.204.149.14:/home/ec2-user/derived_metrics_analysis.db
+scp -i ~/.ssh/alphavest-oracle /Users/abalode/personnel/derived_metrics_analysis.db ubuntu@130.210.91.96:/home/ubuntu/db_new.db
+ssh -i ~/.ssh/alphavest-oracle ubuntu@130.210.91.96 \
+  'sqlite3 ~/db_new.db "PRAGMA integrity_check;" | grep -qx ok && \
+   sudo docker stop stock-portal && cp ~/db_new.db ~/derived_metrics_analysis.db && rm ~/db_new.db && sudo docker start stock-portal'
 ```
 
 ### Redeploy after code changes
+Automatic: `.github/workflows/deploy.yml` runs on push to any **non-main** branch touching `Dockerfile`, `requirements.txt`, `**.py` or `.streamlit/config.toml`, or manually via **Run workflow**. It builds linux/amd64 on the runner, streams the image over SSH (secret `ORACLE_SSH_KEY`), restarts the container on `127.0.0.1:8501`, and prunes old images.
+
+Manual from the Mac:
 ```bash
-# 1. Build for linux/amd64 (EC2 is x86_64, Mac is ARM — must specify platform)
 cd /Users/abalode/personnel/stock
-docker buildx build --platform linux/amd64 -t stock-portal:amd64 --load .
-
-# 2. Push to ECR
-aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin 782818417773.dkr.ecr.ap-south-1.amazonaws.com
-docker tag stock-portal:amd64 782818417773.dkr.ecr.ap-south-1.amazonaws.com/stock-portal:latest
-docker push 782818417773.dkr.ecr.ap-south-1.amazonaws.com/stock-portal:latest
-
-# 3. Pull and restart on EC2
-ssh -i ~/.ssh/stock-portal-key.pem ec2-user@13.204.149.14 \
-  "aws ecr get-login-password --region ap-south-1 | docker login --username AWS --password-stdin 782818417773.dkr.ecr.ap-south-1.amazonaws.com && \
-   docker pull 782818417773.dkr.ecr.ap-south-1.amazonaws.com/stock-portal:latest && \
-   docker stop stock-portal && docker rm stock-portal && \
-   docker run -d --name stock-portal --restart unless-stopped -p 8501:8501 \
-   -v /home/ec2-user/derived_metrics_analysis.db:/app/derived_metrics_analysis.db \
-   782818417773.dkr.ecr.ap-south-1.amazonaws.com/stock-portal:latest"
+docker buildx build --platform linux/amd64 -t stock-portal:latest --load .
+docker save stock-portal:latest | gzip -1 | ssh -i ~/.ssh/alphavest-oracle ubuntu@130.210.91.96 'gunzip | sudo docker load'
+ssh -i ~/.ssh/alphavest-oracle ubuntu@130.210.91.96 \
+  "sudo docker rm -f stock-portal; sudo docker run -d --name stock-portal --restart unless-stopped \
+   -p 127.0.0.1:8501:8501 \
+   -v /home/ubuntu/derived_metrics_analysis.db:/app/derived_metrics_analysis.db \
+   -v /home/ubuntu/.streamlit/secrets.toml:/root/.streamlit/secrets.toml \
+   stock-portal:latest"
 ```
+
+**gh CLI:** two accounts are logged in. `amitbalode82` only has pull access to `balodesecurity/stock`; use `gh auth switch -u balodesecurity` to manage secrets or trigger workflows.
+
+### Server crons (host crontab, UTC)
+Scripts in `/home/ubuntu/crons/` call `docker exec stock-portal python ...`; logs go to `/home/ubuntu/logs/*_cron.log`.
+```cron
+30 5 * * *              /home/ubuntu/crons/cron_sync_companies.sh       # 11:00 IST daily
+30 3,4,5,6,7,8,9 * * 1-5 /home/ubuntu/crons/cron_update_prices.sh        # hourly 9:00–15:00 IST
+30 6 * * 1-5            /home/ubuntu/crons/cron_update_fundamentals.sh  # 12:00 IST
+```
+Ad-hoc full sync on the server: Actions → **Full Stock Sync** (`.github/workflows/full-sync.yml`) runs all three in sequence.
 
 ### Local dev with Docker
 ```bash
@@ -470,6 +481,6 @@ Portal available at http://localhost:8501
 
 ### Architecture
 - **Cloudflare** sits in front — handles SSL (Flexible mode), DNS, DDoS protection
-- **Nginx** on EC2 — reverse proxy from port 80 → Streamlit on port 8501
-- **Docker container** — runs Streamlit portal, mounts DB as volume
+- **Nginx** on the VM (`/etc/nginx/sites-available/alphavest`) — port 80 → Streamlit on `127.0.0.1:8501`; serves `/var/www/html/og-preview.html` to social-media crawlers
+- **Docker container** — runs Streamlit portal, mounts DB and secrets as files
 - **WebSockets** — enabled in Cloudflare (required for Streamlit real-time UI)
