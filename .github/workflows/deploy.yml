@@ -1,4 +1,4 @@
-name: Deploy to EC2
+name: Deploy to Oracle Cloud
 
 # Triggers on push to any branch except main.
 # Workflow: develop on a feature branch → push → auto-deploys to alphavest.in → merge to main when done.
@@ -13,72 +13,69 @@ on:
       - requirements.txt
       - "**.py"
       - .streamlit/config.toml
+  workflow_dispatch: {}
 
 # ── Configuration — update these if infrastructure changes ────────────────────
+# Host: Oracle Cloud Always Free VM "alphavest" (VM.Standard.E2.1.Micro, x86_64, Mumbai).
+# No container registry: the image is built here and streamed to the server over SSH
+# (docker save | ssh docker load), so there is nothing to pay for or authenticate to.
 env:
-  AWS_REGION: ap-south-1
-  ECR_IMAGE: 782818417773.dkr.ecr.ap-south-1.amazonaws.com/stock-portal:latest
-  EC2_HOST: 13.204.149.14
-  EC2_USER: ec2-user
+  SERVER_HOST: 130.210.91.96
+  SERVER_USER: ubuntu
+  IMAGE: stock-portal:latest
   CONTAINER_NAME: stock-portal
   STREAMLIT_PORT: 8501
-  DB_HOST_PATH: /home/ec2-user/derived_metrics_analysis.db
+  DB_HOST_PATH: /home/ubuntu/derived_metrics_analysis.db
   DB_CONTAINER_PATH: /app/derived_metrics_analysis.db
-  SECRETS_HOST_PATH: /home/ec2-user/.streamlit/secrets.toml
+  SECRETS_HOST_PATH: /home/ubuntu/.streamlit/secrets.toml
   SECRETS_CONTAINER_PATH: /root/.streamlit/secrets.toml
 
 jobs:
-  build-image-deploy-to-ec2:
+  build-image-deploy-to-oracle:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to Amazon ECR
-        uses: aws-actions/amazon-ecr-login@v2
-
       - name: Set up Docker Buildx
-        # Buildx enables cross-platform builds — GitHub runners are x86_64 but
-        # we explicitly target linux/amd64 to match the EC2 instance architecture.
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push image to ECR
+      - name: Build image (linux/amd64, matches the server)
         uses: docker/build-push-action@v5
         with:
           context: .
           platforms: linux/amd64
-          push: true
-          tags: ${{ env.ECR_IMAGE }}
+          load: true
+          tags: ${{ env.IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Deploy on EC2
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ env.EC2_HOST }}
-          username: ${{ env.EC2_USER }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          envs: AWS_REGION,ECR_IMAGE,CONTAINER_NAME,STREAMLIT_PORT,DB_HOST_PATH,DB_CONTAINER_PATH,SECRETS_HOST_PATH,SECRETS_CONTAINER_PATH
-          script: |
-            aws ecr get-login-password --region "$AWS_REGION" \
-              | docker login --username AWS --password-stdin \
-                  "$(echo $ECR_IMAGE | cut -d/ -f1)"
-            # Remove stopped containers and unused images to prevent disk exhaustion on the 8GB volume
-            docker system prune -f
-            docker pull "$ECR_IMAGE"
-            docker stop "$CONTAINER_NAME" && docker rm "$CONTAINER_NAME"
-            docker run -d \
-              --name "$CONTAINER_NAME" \
+      - name: Set up SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.ORACLE_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "$SERVER_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Ship image to server
+        run: |
+          docker save "$IMAGE" | gzip -1 \
+            | ssh -i ~/.ssh/deploy_key "$SERVER_USER@$SERVER_HOST" 'gunzip | sudo docker load'
+
+      - name: Restart container
+        run: |
+          ssh -i ~/.ssh/deploy_key "$SERVER_USER@$SERVER_HOST" "
+            set -e
+            sudo docker rm -f $CONTAINER_NAME 2>/dev/null || true
+            # Bind to localhost only — nginx on :80 is the public entry point
+            sudo docker run -d \
+              --name $CONTAINER_NAME \
               --restart unless-stopped \
-              -p "$STREAMLIT_PORT:$STREAMLIT_PORT" \
-              -v "$DB_HOST_PATH:$DB_CONTAINER_PATH" \
-              -v "$SECRETS_HOST_PATH:$SECRETS_CONTAINER_PATH" \
-              "$ECR_IMAGE"
+              -p 127.0.0.1:$STREAMLIT_PORT:$STREAMLIT_PORT \
+              -v $DB_HOST_PATH:$DB_CONTAINER_PATH \
+              -v $SECRETS_HOST_PATH:$SECRETS_CONTAINER_PATH \
+              $IMAGE
+            # Drop old untagged images so the disk doesn't fill up
+            sudo docker image prune -f
+          "
